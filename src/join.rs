@@ -35,6 +35,12 @@ fn samples_per_day(rate: u32) -> u64 {
     u64::from(rate) * 24 * 60 * 60
 }
 
+/// Audio data size from which on a file is probably one the H2n ended
+/// because it reached its size limit. The H2n's exact split size isn't
+/// known; a file whose recording was cut there had 2 035 580 928 bytes of
+/// audio data, and normally ended recordings stay far below 2 GB.
+pub const SPLIT_SIZE: u64 = 1_900_000_000;
+
 /// The properties of a WAV file that matter for detecting continuations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WavInfo {
@@ -63,6 +69,13 @@ impl WavInfo {
         }
         let end = start + self.frames;
         next_start == end || next_start == end % samples_per_day(self.sample_rate)
+    }
+
+    /// True if this is an H2n file (it has a time reference) that is large
+    /// enough that the recorder probably ended it at its size limit and
+    /// continued the recording in a new file.
+    pub fn looks_split(&self) -> bool {
+        self.time_reference.is_some() && self.frames * u64::from(self.block_align) >= SPLIT_SIZE
     }
 }
 
@@ -439,6 +452,26 @@ mod tests {
         assert!(a.is_continued_by(&info(Some(400), 10)));
         assert!(a.is_continued_by(&info(Some(day + 400), 10)));
         assert!(!a.is_continued_by(&info(Some(401), 10)));
+    }
+
+    #[test]
+    fn only_large_broadcast_wav_files_look_split() {
+        let big = |time_reference| WavInfo {
+            channels: 2,
+            sample_rate: 48000,
+            block_align: 6,
+            frames: 2_035_580_928 / 6,
+            time_reference,
+        };
+        assert!(big(Some(0)).looks_split());
+        assert!(!big(None).looks_split());
+        assert!(
+            !WavInfo {
+                frames: 1_332_254_208 / 6,
+                ..big(Some(0))
+            }
+            .looks_split()
+        );
     }
 
     #[test]

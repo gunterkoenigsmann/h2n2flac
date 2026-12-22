@@ -113,6 +113,15 @@ fn main() -> ExitCode {
         for parts in recording.joined() {
             eprintln!("Joining {}", parts.join(" + "));
         }
+        if join {
+            for last in recording.missing_continuations() {
+                eprintln!(
+                    "Warning: {last} is about 2 GB, the size at which the H2n continues a \
+                     recording in a new file, but no file continues it. The rest of the \
+                     recording may be missing."
+                );
+            }
+        }
         // The bar appears only if stderr is a terminal.
         let mut progress = Progress::on_stderr(recording.output());
         if h2n2flac(normalize, &recording, format, &mut progress) == Converted::AlreadyRunning {

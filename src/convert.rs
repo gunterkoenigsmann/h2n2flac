@@ -145,6 +145,20 @@ impl Recording {
             .filter(|parts| parts.len() > 1)
     }
 
+    /// The last files of the XY and of the MS pair if they look as if the
+    /// recorder continued them in a file that isn't there (see
+    /// [`join::WavInfo::looks_split`]): some H2n firmware versions stop
+    /// recording at the size limit instead of starting the next file. Only
+    /// meaningful if the recording was created with `join`.
+    pub fn missing_continuations(&self) -> Vec<&str> {
+        [self.xy.last(), self.ms.last()]
+            .into_iter()
+            .flatten()
+            .filter(|path| join::read_wav_info(Path::new(path)).is_ok_and(|i| i.looks_split()))
+            .map(String::as_str)
+            .collect()
+    }
+
     /// The name of the file the conversion writes.
     pub fn output(&self) -> &str {
         &self.outfilename

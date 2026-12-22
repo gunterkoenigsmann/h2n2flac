@@ -48,6 +48,14 @@ format. In surround mode, "XY" or "MS" in the file name keeps the
 continuations of the two microphone pairs apart. Plain WAV files without
 a `bext` chunk are never joined.
 
+Some H2n firmware versions sometimes stop the recording when a file
+reaches the size limit instead of continuing it in a new file. The files
+contain no marker that says "continued in the next file", so h2n2flac
+warns if the last file of a recording has nearly 2 GB of audio data (at
+least 1.9 GB) and no file continues it: then the rest of the recording
+is probably missing. The warning is printed by `h2n2flac`/`h2n2ogg` only,
+not with `--no-join`.
+
 `h2n2flac *.WAV` converts every recording once: files that are a part of
 a recording that was already converted (a continuation, or the second
 file of an XY/MS pair) are skipped.
