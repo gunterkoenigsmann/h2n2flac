@@ -116,7 +116,7 @@ fn main() -> ExitCode {
         if join {
             for last in recording.missing_continuations() {
                 eprintln!(
-                    "Warning: {last} is about 2 GB, the size at which the H2n continues a \
+                    "Warning: {last} has the size at which the H2n continues a \
                      recording in a new file, but no file continues it. The rest of the \
                      recording may be missing."
                 );

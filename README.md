@@ -51,9 +51,9 @@ a `bext` chunk are never joined.
 Some H2n firmware versions sometimes stop the recording when a file
 reaches the size limit instead of continuing it in a new file. The files
 contain no marker that says "continued in the next file", so h2n2flac
-warns if the last file of a recording has nearly 2 GB of audio data (at
-least 1.9 GB) and no file continues it: then the rest of the recording
-is probably missing. The warning is printed by `h2n2flac`/`h2n2ogg` only,
+warns if the last file of a recording has exactly the size at which the
+H2n ends a file (2 035 580 928 bytes of audio data) and no file continues
+it: then the rest of the recording is probably missing. The warning is printed by `h2n2flac`/`h2n2ogg` only,
 not with `--no-join`.
 
 `h2n2flac *.WAV` converts every recording once: files that are a part of
