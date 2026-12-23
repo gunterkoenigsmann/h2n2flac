@@ -48,6 +48,14 @@ format. In surround mode, "XY" or "MS" in the file name keeps the
 continuations of the two microphone pairs apart. Plain WAV files without
 a `bext` chunk are never joined.
 
+If the time references don't line up exactly, a file still continues
+another one if that one has exactly the size at which the H2n ends a
+file (2 035 580 928 bytes of audio data), it is the next file of the same
+microphone pair by file number (`SR009` before `SR010`), it has the same
+format, and its time reference is within 2 seconds of where the other
+file ends. The time check keeps a later, unrelated recording from being
+appended when the real continuation was deleted.
+
 Some H2n firmware versions sometimes stop the recording when a file
 reaches the size limit instead of continuing it in a new file. The files
 contain no marker that says "continued in the next file", so h2n2flac
