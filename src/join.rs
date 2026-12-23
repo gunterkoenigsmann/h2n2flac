@@ -22,9 +22,28 @@
 //! continuation of the MS file. The pair is recognised by "XY" or "MS" in
 //! the file name, as in `SR001XY.WAV`.
 //!
+//! # Fallback: full-size file plus the next file number
+//!
+//! The H2n writes no marker that says "continued in the next file". What a
+//! continued file does have is an exact size: the H2n ends a file when it
+//! holds [`SPLIT_SIZE`] bytes of audio data, and it numbers its files. So if
+//! the time references don't connect two files exactly, a file still counts
+//! as the continuation of another one if
+//!
+//! * the other one has exactly [`SPLIT_SIZE`] bytes of audio data
+//!   ([`WavInfo::looks_split`]),
+//! * it is the very next file of the same microphone pair in the order of
+//!   the file numbers (see [`cmp_natural`]; no particular naming scheme is
+//!   assumed, only that the numbers count up), and
+//! * it has the same format, and its time reference doesn't contradict:
+//!   it starts within [`TIME_TOLERANCE_SECONDS`] of where the other file
+//!   ends. That keeps an unrelated, later recording from being appended if
+//!   the real continuation was deleted.
+//!
 //! Only the headers of the files are read here; joining the audio data is
 //! done by `Source` in `convert.rs`.
 
+use std::cmp::Ordering;
 use std::fs::{self, File};
 use std::io::{self, BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -40,6 +59,12 @@ fn samples_per_day(rate: u32) -> u64 {
 /// 32 KiB header). It is divisible by the frame size of every format the
 /// H2n records (16 or 24 bit, 2 or 4 channels).
 pub const SPLIT_SIZE: u64 = 2_035_580_928;
+
+/// How far (in seconds) the time reference of a file that follows a
+/// full-size file by number may be from where that file ends. A recorder
+/// clock with a resolution of one second is off by up to a second; a new
+/// recording started by hand comes later than that.
+pub const TIME_TOLERANCE_SECONDS: u64 = 2;
 
 /// The properties of a WAV file that matter for detecting continuations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +94,31 @@ impl WavInfo {
         }
         let end = start + self.frames;
         next_start == end || next_start == end % samples_per_day(self.sample_rate)
+    }
+
+    /// True if both files have the same channel count, sample rate and
+    /// sample format, so that they can be joined.
+    pub fn same_format(&self, other: &WavInfo) -> bool {
+        self.channels == other.channels
+            && self.sample_rate == other.sample_rate
+            && self.block_align == other.block_align
+    }
+
+    /// True if `next` starts within [`TIME_TOLERANCE_SECONDS`] of where
+    /// `self` ends, by the time references (also across midnight).
+    pub fn ends_near_start_of(&self, next: &WavInfo) -> bool {
+        let (Some(start), Some(next_start)) = (self.time_reference, next.time_reference) else {
+            return false;
+        };
+        let day = samples_per_day(self.sample_rate);
+        if day == 0 {
+            return false;
+        }
+        let end = (start + self.frames) % day;
+        let next_start = next_start % day;
+        let distance = end.abs_diff(next_start);
+        // The shorter way round the clock.
+        distance.min(day - distance) <= TIME_TOLERANCE_SECONDS * u64::from(self.sample_rate)
     }
 
     /// True if this is an H2n file (it has a time reference) that the
@@ -190,6 +240,48 @@ pub fn pair_of(path: &Path) -> Pair {
     }
 }
 
+/// Compares file names the way a person reads numbers in them: digit runs
+/// are compared by their value, so `SR9` comes before `SR10`, and a name
+/// comes before its own extensions (`SR001XY` before `SR001XY-0001`). Only
+/// the file stem counts, case ignored.
+pub fn cmp_natural(a: &Path, b: &Path) -> Ordering {
+    let stem = |p: &Path| {
+        p.file_stem()
+            .map(|s| s.to_string_lossy().to_uppercase())
+            .unwrap_or_default()
+    };
+    let (a, b) = (stem(a), stem(b));
+    let (mut a, mut b) = (a.as_str(), b.as_str());
+    loop {
+        match (a.chars().next(), b.chars().next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
+                let digits =
+                    |s: &str| s.len() - s.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+                let (na, nb) = (&a[..digits(a)], &b[..digits(b)]);
+                // Compare by value without parsing (numbers may be long):
+                // without leading zeros, the longer number is the larger one.
+                let (va, vb) = (na.trim_start_matches('0'), nb.trim_start_matches('0'));
+                let order = va.len().cmp(&vb.len()).then_with(|| va.cmp(vb));
+                if order != Ordering::Equal {
+                    return order;
+                }
+                a = &a[na.len()..];
+                b = &b[nb.len()..];
+            }
+            (Some(x), Some(y)) => {
+                if x != y {
+                    return x.cmp(&y);
+                }
+                a = &a[x.len_utf8()..];
+                b = &b[y.len_utf8()..];
+            }
+        }
+    }
+}
+
 /// A WAV file and its header information.
 #[derive(Debug, Clone)]
 pub struct Candidate {
@@ -206,6 +298,26 @@ pub struct Candidate {
 /// be among the candidates.
 pub fn chain_from(start: &Candidate, candidates: &[Candidate]) -> Vec<PathBuf> {
     let pair = pair_of(&start.path);
+
+    // All files of this microphone pair in the order of their numbers, for
+    // the fallback rule (see the module documentation).
+    let mut numbered: Vec<&Candidate> = std::iter::once(start)
+        .chain(candidates.iter().filter(|c| c.path != start.path))
+        .filter(|c| pair_of(&c.path) == pair)
+        .collect();
+    numbered.sort_by(|a, b| cmp_natural(&a.path, &b.path));
+    let follows_by_number = |previous: &Candidate, next: &Candidate| -> bool {
+        previous.info.looks_split()
+            && previous.info.same_format(&next.info)
+            && previous.info.ends_near_start_of(&next.info)
+            && numbered
+                .windows(2)
+                .any(|w| w[0].path == previous.path && w[1].path == next.path)
+    };
+    let continues = |previous: &Candidate, next: &Candidate| -> bool {
+        previous.info.is_continued_by(&next.info) || follows_by_number(previous, next)
+    };
+
     // The indices of the candidates that pass `test`, belong to the same
     // microphone pair and aren't in the chain yet.
     let fitting = |chain: &[&Candidate], test: &dyn Fn(&Candidate) -> bool| -> Vec<usize> {
@@ -224,7 +336,7 @@ pub fn chain_from(start: &Candidate, candidates: &[Candidate]) -> Vec<PathBuf> {
     // Forward: the files that continue the last one in the chain.
     loop {
         let last = chain[chain.len() - 1];
-        let next = fitting(&chain, &|c| last.info.is_continued_by(&c.info));
+        let next = fitting(&chain, &|c| continues(last, c));
         match next.as_slice() {
             [i] => chain.push(&candidates[*i]),
             [] => break,
@@ -238,7 +350,7 @@ pub fn chain_from(start: &Candidate, candidates: &[Candidate]) -> Vec<PathBuf> {
     // Backward: the files that the first one in the chain continues.
     loop {
         let first = chain[0];
-        let previous = fitting(&chain, &|c| c.info.is_continued_by(&first.info));
+        let previous = fitting(&chain, &|c| continues(c, first));
         match previous.as_slice() {
             [i] => chain.insert(0, &candidates[*i]),
             [] => break,
@@ -375,6 +487,19 @@ pub fn write_bwf(
     file.extend_from_slice(&(body.len() as u32).to_le_bytes());
     file.extend_from_slice(&body);
     fs::write(path, file).unwrap();
+}
+
+/// Test helper: writes only the header of a 24-bit stereo Broadcast WAV
+/// file whose data chunk claims `data_bytes` bytes, without the audio data.
+/// The header parser never reads the data, so this stands in for a 2 GB
+/// file in a few hundred bytes.
+#[cfg(test)]
+pub fn write_bwf_header(path: &Path, rate: u32, data_bytes: u32, time_reference: u64) {
+    write_bwf(path, 2, rate, 0, Some(time_reference), |_, _| 0.0);
+    let mut bytes = fs::read(path).unwrap();
+    let at = bytes.len() - 4;
+    bytes[at..].copy_from_slice(&data_bytes.to_le_bytes());
+    fs::write(path, bytes).unwrap();
 }
 
 #[cfg(test)]
@@ -598,6 +723,176 @@ mod tests {
         write_bwf(&dir.join("a.wav"), 2, RATE, 300, None, |_, _| 0.0);
         write_bwf(&dir.join("b.wav"), 2, RATE, 300, None, |_, _| 0.0);
         assert_eq!(find_chain(&dir.join("a.wav")), vec![dir.join("a.wav")]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Frames in a full-size (split) 24-bit stereo file.
+    const FULL: u64 = SPLIT_SIZE / 6;
+
+    fn full(name: &str, time_reference: u64) -> Candidate {
+        candidate(name, time_reference, FULL)
+    }
+
+    fn paths(names: &[&str]) -> Vec<PathBuf> {
+        names.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn natural_order_compares_numbers_by_value() {
+        let less = |a: &str, b: &str| cmp_natural(Path::new(a), Path::new(b)) == Ordering::Less;
+        assert!(less("SR009XY.WAV", "SR010XY.WAV"));
+        assert!(less("ZOOM0099.WAV", "ZOOM0100.WAV"));
+        assert!(less("a9.wav", "a10.wav"));
+        assert!(less("SR001XY.WAV", "SR001XY-0001.WAV"));
+        assert!(less("SR001XY-0009.WAV", "SR001XY-0010.WAV"));
+        assert!(less("sr001xy.wav", "SR002XY.WAV"));
+        assert_eq!(
+            cmp_natural(Path::new("dir/SR01.WAV"), Path::new("SR1.wav")),
+            Ordering::Equal
+        );
+    }
+
+    #[test]
+    fn time_tolerance_allows_a_clock_with_second_resolution() {
+        let rate = u64::from(RATE);
+        let a = info(Some(1000 * rate), FULL);
+        let end = 1000 * rate + FULL;
+        for next_start in [end, end - 2 * rate, end + 2 * rate, end + 123] {
+            assert!(a.ends_near_start_of(&info(Some(next_start), 10)));
+        }
+        for next_start in [end + 2 * rate + 1, end - 2 * rate - 1, 0, 1000 * rate] {
+            assert!(!a.ends_near_start_of(&info(Some(next_start), 10)));
+        }
+        assert!(!a.ends_near_start_of(&info(None, 10)));
+        // Across midnight.
+        let day = samples_per_day(RATE);
+        let late = info(Some(day - FULL - rate), FULL);
+        assert!(late.ends_near_start_of(&info(Some(day - rate / 2), 10)));
+        assert!(late.ends_near_start_of(&info(Some(rate / 2), 10)));
+    }
+
+    // The H2n's naming of continuation files isn't known yet; these are two
+    // plausible schemes. The fallback only relies on the numbers counting up.
+    #[test]
+    fn full_file_is_continued_by_the_next_number_despite_inexact_time() {
+        let rate = u64::from(RATE);
+        // The continuation's time reference is a second late, as from a
+        // clock that counts whole seconds: the exact rule fails.
+        for names in [
+            ["SR009XY.WAV", "SR010XY.WAV", "SR011XY.WAV"],
+            ["SR009XY.WAV", "SR009XY-0001.WAV", "SR009XY-0002.WAV"],
+        ] {
+            let candidates = vec![
+                candidate(names[2], 5000 + 2 * FULL + 2 * rate, 777),
+                full(names[0], 5000),
+                full(names[1], 5000 + FULL + rate),
+                // The other pair, same times: must stay apart.
+                full("SR009MS.WAV", 5000),
+            ];
+            // Found from any of the parts, forwards and backwards.
+            for start in &candidates[0..3] {
+                assert_eq!(chain_from(start, &candidates), paths(&names), "{names:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_next_number_is_not_joined_without_all_evidence() {
+        let rate = u64::from(RATE);
+        let end = 5000 + FULL;
+        let alone = |candidates: &[Candidate]| {
+            assert_eq!(
+                chain_from(&candidates[0], candidates),
+                paths(&["SR001XY.WAV"])
+            );
+        };
+        // The first file isn't full: a recording stopped by hand. (The
+        // next file starts a second after it ends, so the exact rule
+        // doesn't connect them either.)
+        alone(&[
+            candidate("SR001XY.WAV", 5000, FULL - 1),
+            candidate("SR002XY.WAV", end - 1 + rate, 10),
+        ]);
+        // The next number starts a minute later: the continuation was
+        // deleted, this is another recording.
+        alone(&[
+            full("SR001XY.WAV", 5000),
+            candidate("SR002XY.WAV", end + 60 * rate, 10),
+        ]);
+        // A different format.
+        alone(&[
+            full("SR001XY.WAV", 5000),
+            Candidate {
+                path: PathBuf::from("SR002XY.WAV"),
+                info: WavInfo {
+                    sample_rate: 44100,
+                    ..info(Some(end + rate), 10)
+                },
+            },
+        ]);
+        // Another file of the pair comes in between by number: only the
+        // very next one is considered, even if a later one would fit.
+        alone(&[
+            full("SR001XY.WAV", 5000),
+            candidate("SR002XY.WAV", end + 60 * rate, 10),
+            candidate("SR003XY.WAV", end + rate, 10),
+        ]);
+        // No bext chunk in the next file, so no time to check.
+        alone(&[
+            full("SR001XY.WAV", 5000),
+            Candidate {
+                path: PathBuf::from("SR002XY.WAV"),
+                info: info(None, 10),
+            },
+        ]);
+    }
+
+    #[test]
+    fn a_numbered_continuation_is_found_on_disk() {
+        let dir = test_dir("numbered");
+        let rate = u64::from(RATE);
+        // Header-only stand-ins: two full-size parts and a short last one,
+        // each continuation's time reference one second late.
+        write_bwf_header(&dir.join("SR001XY.WAV"), RATE, SPLIT_SIZE as u32, 100);
+        write_bwf_header(
+            &dir.join("SR002XY.WAV"),
+            RATE,
+            SPLIT_SIZE as u32,
+            100 + FULL + rate,
+        );
+        write_bwf(
+            &dir.join("SR003XY.WAV"),
+            2,
+            RATE,
+            50,
+            Some(100 + 2 * (FULL + rate)),
+            |_, _| 0.0,
+        );
+        // A later, unrelated recording.
+        write_bwf(
+            &dir.join("SR004XY.WAV"),
+            2,
+            RATE,
+            50,
+            Some(100 + 3 * FULL),
+            |_, _| 0.0,
+        );
+
+        let parts =
+            |names: &[&str]| -> Vec<PathBuf> { names.iter().map(|n| dir.join(n)).collect() };
+        assert_eq!(
+            find_chain(&dir.join("SR002XY.WAV")),
+            parts(&["SR001XY.WAV", "SR002XY.WAV", "SR003XY.WAV"])
+        );
+        assert_eq!(
+            find_chain(&dir.join("SR004XY.WAV")),
+            parts(&["SR004XY.WAV"])
+        );
+        assert!(
+            read_wav_info(&dir.join("SR001XY.WAV"))
+                .unwrap()
+                .looks_split()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
